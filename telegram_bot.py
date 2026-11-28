@@ -11,6 +11,10 @@ Variables de entorno:
   TELEGRAM_UPLOAD_CHATS   ids (de chat o de usuario) que pueden SUBIR la planilla
                           mandándole el .xlsx al bot. Vacío = el bot no acepta planillas.
   TELEGRAM_MAX_FILE_MB    tamaño máximo de planilla por Telegram (default 20, límite de Telegram)
+  TELEGRAM_BOT_TOKEN_BARI        (opcional) segundo bot que consulta la base BARI
+  TELEGRAM_ALLOWED_CHATS_BARI    chats permitidos del bot BARI (si falta, usa TELEGRAM_ALLOWED_CHATS)
+  TELEGRAM_BASE_BARI             base del segundo bot (default BARI)
+  TELEGRAM_UPLOAD_CHATS_BARI     quién puede subir planilla por el bot BARI (si falta, usa TELEGRAM_UPLOAD_CHATS)
 """
 from __future__ import annotations
 
@@ -86,8 +90,9 @@ def sort_key(item: tuple[str, dict]) -> tuple:
 class StockLookup:
     """Lee el JSON procesado del servidor y lo recarga cuando cambia la planilla."""
 
-    def __init__(self, data_file: Path):
+    def __init__(self, data_file: Path, base: str = BASE):
         self.data_file = data_file
+        self.base = base
         self._mtime = None
         self._index: dict[str, dict] = {}
         self._lock = threading.Lock()
@@ -147,9 +152,9 @@ class StockLookup:
         if not matches:
             return f"❓ <b>{shown}</b>: ese código no existe en la planilla."
 
-        in_stock = [(k, v) for k, v in matches if float(v.get("bases", {}).get(BASE, 0) or 0) > 0]
+        in_stock = [(k, v) for k, v in matches if float(v.get("bases", {}).get(self.base, 0) or 0) > 0]
         if not in_stock:
-            return f"❌ <b>{shown}</b>: no hay stock en {BASE}."
+            return f"❌ <b>{shown}</b>: no hay stock en {self.base}."
 
         lines: list[str] = []
         current_sku = None
@@ -161,15 +166,15 @@ class StockLookup:
                     lines.append("")
                 nombre = html.escape(str(product.get("nombre") or ""))
                 lines.append(f"📦 <b>{html.escape(sku or key)}</b>" + (f" · {nombre}" if nombre else ""))
-            qty = float(product["bases"][BASE])
+            qty = float(product["bases"][self.base])
             color = html.escape(str(product.get("color") or "-"))
             talle = html.escape(str(product.get("talle") or "-"))
             lines.append(
                 f"• <code>{html.escape(key)}</code>\n"
                 f"   Color <b>{color}</b> · Talle <b>{talle}</b> · {fmt_number(qty)} u · <b>{fmt_price(product.get('precio'))}</b>"
             )
-        total = sum(float(v["bases"][BASE]) for _, v in in_stock)
-        footer = f"\n\n✅ {len(in_stock)} variante{'s' if len(in_stock) != 1 else ''} con stock en {BASE} · {fmt_number(total)} u"
+        total = sum(float(v["bases"][self.base]) for _, v in in_stock)
+        footer = f"\n\n✅ {len(in_stock)} variante{'s' if len(in_stock) != 1 else ''} con stock en {self.base} · {fmt_number(total)} u"
         if len(in_stock) > MAX_ITEMS:
             footer += f"\n(mostrando {MAX_ITEMS}; escribí también el color para acotar)"
         return "\n".join(lines) + footer
@@ -189,6 +194,7 @@ class TelegramBot:
         upload_handler: UploadHandler | None = None,
         upload_dir: Path | None = None,
     ):
+        self.base = lookup.base
         self.token = token
         self.lookup = lookup
         self.allowed = allowed
@@ -199,7 +205,7 @@ class TelegramBot:
         self.offset = 0
         self.status: dict[str, Any] = {
             "enabled": True, "connected": False, "username": None, "lastError": None,
-            "base": BASE, "allowedChats": len(allowed), "lastMessageAt": None,
+            "base": self.base, "allowedChats": len(allowed), "lastMessageAt": None,
             "uploadEnabled": self.upload_enabled, "uploadChats": len(self.upload_chats),
             "lastUpload": None,
         }
@@ -260,7 +266,7 @@ class TelegramBot:
             self.send(chat_id, "📎 Este bot sólo consulta stock; la planilla se sube por la web.", reply_to)
             return
         if not self.can_upload(message):
-            self.log(f"[telegram] intento de subir '{name}' sin permiso desde chat {chat_id} (usuario {who})")
+            self.log(f"[telegram:{self.base}] intento de subir '{name}' sin permiso desde chat {chat_id} (usuario {who})")
             self.send(chat_id, "⛔ No tenés permiso para subir planillas desde Telegram.", reply_to)
             return
         if not name.lower().endswith(".xlsx"):
@@ -275,7 +281,7 @@ class TelegramBot:
         self.send(chat_id, f"⏳ Recibí <b>{html.escape(name)}</b>, procesando…", reply_to)
         # En otro hilo: mientras se procesa, el bot sigue respondiendo consultas.
         threading.Thread(
-            target=self._process_upload, args=(message, name, who), name="telegram-upload", daemon=True
+            target=self._process_upload, args=(message, name, who), name=f"telegram-upload-{self.base}", daemon=True
         ).start()
 
     def _process_upload(self, message: dict, name: str, who: Any) -> None:
@@ -289,7 +295,7 @@ class TelegramBot:
         except Exception as error:
             if target.exists():
                 target.unlink()
-            self.log(f"[telegram] no pude procesar '{name}' de {who}: {error}")
+            self.log(f"[telegram:{self.base}] no pude procesar '{name}' de {who}: {error}")
             try:
                 self.send(chat_id, f"❌ No pude procesar <b>{html.escape(name)}</b>: {html.escape(str(error))}", reply_to)
             except Exception:
@@ -297,12 +303,12 @@ class TelegramBot:
             return
 
         self.status["lastUpload"] = {"name": meta.get("name"), "at": meta.get("uploadedAt"), "by": str(who)}
-        units = float((meta.get("totals") or {}).get(BASE, 0) or 0)
+        units = float((meta.get("totals") or {}).get(self.base, 0) or 0)
         price = meta.get("priceColumn")
         text = (
             f"✅ Planilla <b>{html.escape(str(meta.get('name')))}</b> cargada.\n"
             f"• {fmt_number(float(meta.get('productCount') or 0))} productos\n"
-            f"• {fmt_number(units)} u en {BASE}\n"
+            f"• {fmt_number(units)} u en {self.base}\n"
             f"• Precio: {html.escape(str(price)) if price else '⚠️ no encontré la columna RETAIL'}\n"
             f"• Procesada en {meta.get('processSeconds')} s\n\n"
             "Ya se ve en la web y en las consultas del bot."
@@ -310,7 +316,7 @@ class TelegramBot:
         try:
             self.send(chat_id, text, reply_to)
         except Exception as error:
-            self.log(f"[telegram] planilla cargada pero no pude avisar: {error}")
+            self.log(f"[telegram:{self.base}] planilla cargada pero no pude avisar: {error}")
 
     # --- lógica ---
     def handle(self, message: dict) -> None:
@@ -328,14 +334,23 @@ class TelegramBot:
         command = text.split()[0].split("@")[0].lower() if text.startswith("/") else ""
 
         if command == "/id":
-            self.send(chat_id, f"🆔 El id de este chat es <code>{chat_id}</code>")
+            sender = message.get("from") or {}
+            target = (message.get("reply_to_message") or {}).get("from") or sender
+            name = html.escape(" ".join(filter(None, [target.get("first_name"), target.get("last_name")])) or "usuario")
+            user = f" (@{html.escape(target['username'])})" if target.get("username") else ""
+            lines = []
+            if message["chat"].get("type") != "private":
+                lines.append(f"👥 Id de este grupo: <code>{chat_id}</code>")
+            lines.append(f"👤 Id de {name}{user}: <code>{target.get('id')}</code>")
+            self.send(chat_id, "\n".join(lines), reply_to=message.get("message_id"))
             return
         if self.allowed and chat_id not in self.allowed and not self.can_upload(message):
-            self.log(f"[telegram] chat no autorizado {chat_id} ({message['chat'].get('username') or message['chat'].get('title') or ''})")
-            self.send(chat_id, f"⛔ Este chat no está autorizado.\nPasale este id al administrador: <code>{chat_id}</code>")
+            self.log(f"[telegram:{self.base}] chat no autorizado {chat_id} ({message['chat'].get('username') or message['chat'].get('title') or ''})")
+            if command or message["chat"].get("type") == "private":  # en grupos sin autorizar no spameo
+                self.send(chat_id, f"⛔ Este chat no está autorizado.\nPasale este id al administrador: <code>{chat_id}</code>")
             return
         if command in ("/start", "/ayuda", "/help"):
-            self.send(chat_id, HELP_TEXT.format(base=BASE) + (HELP_UPLOAD if self.can_upload(message) else ""))
+            self.send(chat_id, HELP_TEXT.format(base=self.base) + (HELP_UPLOAD if self.can_upload(message) else ""))
             return
         if command in ("/subir", "/planilla"):
             if self.can_upload(message):
@@ -343,7 +358,8 @@ class TelegramBot:
             else:
                 self.send(chat_id, "⛔ No tenés permiso para subir planillas desde Telegram.")
             return
-        if command in ("/stock", "/s", "/buscar"):
+        command_given = command in ("/stock", "/s", "/buscar")
+        if command_given:
             text = text.split(maxsplit=1)[1] if len(text.split(maxsplit=1)) > 1 else ""
             if not text:
                 self.send(chat_id, "Escribí el código después del comando, ej: <code>/stock 25551 NLSA</code>")
@@ -353,8 +369,14 @@ class TelegramBot:
             return
 
         self.status["lastMessageAt"] = int(time.time())
+        in_group = message["chat"].get("type") in ("group", "supergroup")
+        if in_group and not command_given and (len(text) > 60 or len(text.split()) > 4):
+            return  # charla común del grupo: no es un código, no contesto
+        if in_group and not command_given and not self.lookup.find(text):
+            self.log(f"[telegram:{self.base}] grupo {chat_id}: '{text[:40]}' no es un código, lo ignoro")
+            return  # en grupos no contesto a mensajes que no son códigos
         answer = self.lookup.answer(text)
-        self.log(f"[telegram] consulta '{text}' de {chat_id} -> {answer.splitlines()[0][:80]}")
+        self.log(f"[telegram:{self.base}] consulta '{text}' de {chat_id} -> {answer.splitlines()[0][:80]}")
         self.send(chat_id, answer, reply_to=message.get("message_id"))
 
     def run(self) -> None:
@@ -366,7 +388,7 @@ class TelegramBot:
                     self.call("deleteWebhook", {"drop_pending_updates": False})
                     try:
                         commands = [
-                            {"command": "stock", "description": f"Consultar stock en {BASE}"},
+                            {"command": "stock", "description": f"Consultar stock en {self.base}"},
                             {"command": "ayuda", "description": "Cómo usar el bot"},
                             {"command": "id", "description": "Ver el id de este chat"},
                         ]
@@ -376,7 +398,7 @@ class TelegramBot:
                     except Exception:
                         pass
                     self.status.update(connected=True, username=me.get("username"), lastError=None)
-                    self.log(f"[telegram] bot @{me.get('username')} conectado · base {BASE}"
+                    self.log(f"[telegram:{self.base}] bot @{me.get('username')} conectado · base {self.base}"
                              + (f" · {len(self.allowed)} chat(s) autorizados" if self.allowed else " · SIN lista de chats (cualquiera puede consultar)")
                              + (f" · subida de planillas habilitada para {len(self.upload_chats)} id(s)" if self.upload_enabled else " · subida de planillas desactivada"))
                 updates = self.call("getUpdates", {"offset": self.offset, "timeout": 50, "allowed_updates": ["message"]}, timeout=65)
@@ -389,23 +411,23 @@ class TelegramBot:
                     try:
                         self.handle(message)
                     except Exception as error:  # un mensaje malo no tumba el bot
-                        self.log(f"[telegram] error respondiendo: {error}")
+                        self.log(f"[telegram:{self.base}] error respondiendo: {error}")
             except urllib.error.HTTPError as error:
                 detail = error.read().decode("utf-8", "ignore")[:200]
                 self.status.update(connected=False, lastError=f"HTTP {error.code}")
                 if error.code == 401:
-                    self.log("[telegram] token inválido: revisá TELEGRAM_BOT_TOKEN. Bot detenido.")
+                    self.log(f"[telegram:{self.base}] token inválido: revisá TELEGRAM_BOT_TOKEN. Bot detenido.")
                     self.status["enabled"] = False
                     return
                 if error.code == 409:
-                    self.log("[telegram] otro proceso está usando este bot (¿dos contenedores con el mismo token?).")
+                    self.log(f"[telegram:{self.base}] otro proceso está usando este bot (¿dos contenedores con el mismo token?).")
                 else:
-                    self.log(f"[telegram] HTTP {error.code}: {detail}")
+                    self.log(f"[telegram:{self.base}] HTTP {error.code}: {detail}")
                 time.sleep(backoff)
                 backoff = min(backoff * 2, 60)
             except Exception as error:
                 self.status.update(connected=False, lastError=str(error)[:200])
-                self.log(f"[telegram] sin conexión ({error}); reintento en {backoff}s")
+                self.log(f"[telegram:{self.base}] sin conexión ({error}); reintento en {backoff}s")
                 time.sleep(backoff)
                 backoff = min(backoff * 2, 60)
 
@@ -419,17 +441,42 @@ def parse_ids(value: str) -> set[int]:
     return ids
 
 
+def start_bots(data_file: Path, upload_handler: UploadHandler | None = None) -> dict[str, TelegramBot]:
+    """Arranca un bot por cada token definido (LOCAL y, opcional, BARI). Comparten planilla y precio."""
+    specs = [
+        # (token, chats permitidos, base, base por defecto, quién puede subir planilla)
+        ("TELEGRAM_BOT_TOKEN", "TELEGRAM_ALLOWED_CHATS", "TELEGRAM_BASE", "LOCAL", "TELEGRAM_UPLOAD_CHATS"),
+        ("TELEGRAM_BOT_TOKEN_BARI", "TELEGRAM_ALLOWED_CHATS_BARI", "TELEGRAM_BASE_BARI", "BARI", "TELEGRAM_UPLOAD_CHATS_BARI"),
+    ]
+    bots: dict[str, TelegramBot] = {}
+    tokens_seen: dict[str, str] = {}
+    for token_var, chats_var, base_var, default_base, upload_var in specs:
+        token = env(token_var)
+        if not token:
+            print(f"[telegram] {token_var} vacío: ese bot no arranca.", flush=True)
+            continue
+        base = normalize(env(base_var, default_base)) or default_base
+        if token in tokens_seen:
+            print(f"[telegram] {token_var} repite el token de {tokens_seen[token]}: cada bot necesita su propio token (@BotFather). Lo ignoro.", flush=True)
+            continue
+        if base in bots:
+            print(f"[telegram] {token_var} usa la base {base}, que ya tiene otro bot. Lo ignoro.", flush=True)
+            continue
+        tokens_seen[token] = token_var
+        if ":" not in token:
+            print(f"[telegram] OJO: el token de {token_var} no tiene el formato 123456789:AAxxxx.", flush=True)
+        allowed = parse_ids(env(chats_var) or env("TELEGRAM_ALLOWED_CHATS"))
+        upload_chats = parse_ids(env(upload_var) or env("TELEGRAM_UPLOAD_CHATS"))
+        bot = TelegramBot(
+            token, StockLookup(data_file, base), allowed, log=lambda m: print(m, flush=True),
+            upload_chats=upload_chats, upload_handler=upload_handler,
+        )
+        threading.Thread(target=bot.run, name=f"telegram-bot-{base}", daemon=True).start()
+        bots[base] = bot
+    return bots
+
+
 def start_bot(data_file: Path, upload_handler: UploadHandler | None = None) -> TelegramBot | None:
-    token = env("TELEGRAM_BOT_TOKEN")
-    if not token:
-        return None
-    allowed = parse_ids(env("TELEGRAM_ALLOWED_CHATS"))
-    upload_chats = parse_ids(env("TELEGRAM_UPLOAD_CHATS"))
-    if ":" not in token:
-        print("[telegram] OJO: el token no tiene el formato 123456789:AAxxxx. Revisá TELEGRAM_BOT_TOKEN.", flush=True)
-    bot = TelegramBot(
-        token, StockLookup(data_file), allowed, log=lambda m: print(m, flush=True),
-        upload_chats=upload_chats, upload_handler=upload_handler,
-    )
-    threading.Thread(target=bot.run, name="telegram-bot", daemon=True).start()
-    return bot
+    """Compatibilidad: arranca todos los bots y devuelve el primero."""
+    bots = start_bots(data_file, upload_handler)
+    return next(iter(bots.values()), None)

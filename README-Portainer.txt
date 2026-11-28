@@ -145,3 +145,18 @@ Notas
 - UPLOAD_TOKEN sigue aplicando sólo a la web; en Telegram el permiso es la lista de ids.
 - Conviene mandarla por chat privado con el bot: en grupos, con la privacidad del
   bot activada, Telegram puede no entregarle los archivos.
+
+
+DOS BOTS: LOCAL + BARI (v3.2.1)
+Un solo contenedor corre los dos bots, con la misma planilla y el mismo precio (RETAIL).
+Variables en Portainer > Stack > Environment variables:
+  TELEGRAM_BOT_TOKEN            token del bot LOCAL
+  TELEGRAM_ALLOWED_CHATS        chats autorizados del bot LOCAL
+  TELEGRAM_BOT_TOKEN_BARI       token del bot BARI (distinto del de LOCAL)
+  TELEGRAM_ALLOWED_CHATS_BARI   chats autorizados del bot BARI (vacío = usa los de LOCAL)
+  TELEGRAM_UPLOAD_CHATS         quién puede subir la planilla por Telegram
+  TELEGRAM_UPLOAD_CHATS_BARI    ídem por el bot BARI (vacío = usa TELEGRAM_UPLOAD_CHATS)
+/api/health muestra "telegram": {..., "bots": {"LOCAL": {...}, "BARI": {...}}}.
+En los logs cada línea indica el bot: [telegram:LOCAL] o [telegram:BARI].
+/id en un grupo muestra el id del grupo y el de quien escribe; respondiendo con /id
+al mensaje de otro miembro muestra el id de esa persona.

@@ -1,7 +1,7 @@
 services:
   stock-buscador:
     build: .
-    image: stock-buscador:3.2.0
+    image: stock-buscador:3.2.1
     pull_policy: build        # en Portainer: reconstruye la imagen en cada redeploy
     container_name: stock-buscador
     restart: unless-stopped
@@ -18,6 +18,11 @@ services:
       # Opcional: ids que pueden subir la planilla mandándole el .xlsx al bot (vacío = no se puede)
       TELEGRAM_UPLOAD_CHATS: ${TELEGRAM_UPLOAD_CHATS:-}
       TELEGRAM_BASE: ${TELEGRAM_BASE:-LOCAL}
+      # Segundo bot (opcional): consulta la base BARI. Necesita su propio token de @BotFather.
+      TELEGRAM_BOT_TOKEN_BARI: ${TELEGRAM_BOT_TOKEN_BARI:-}
+      TELEGRAM_ALLOWED_CHATS_BARI: ${TELEGRAM_ALLOWED_CHATS_BARI:-}
+      TELEGRAM_UPLOAD_CHATS_BARI: ${TELEGRAM_UPLOAD_CHATS_BARI:-}
+      TELEGRAM_BASE_BARI: ${TELEGRAM_BASE_BARI:-BARI}
       UPLOAD_TOKEN: ${UPLOAD_TOKEN:-}
       PRICE_COLUMN: ${PRICE_COLUMN:-}
 
